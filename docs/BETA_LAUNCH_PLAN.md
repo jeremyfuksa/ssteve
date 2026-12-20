@@ -1,6 +1,11 @@
 # SSTeVe Beta Launch Plan
 
-> **Re-baselined 2026-08-05.** The January target date lapsed during a dormancy. As of PRs #13–#15: Priorities 1 and 2 below are **fully complete and tested** (including the watcher wiring and WebSocket library events this plan lists as open), and much of Priority 3's coverage exists (444 tests, zero CI exclusions, ruff/mypy gates). The task detail below is kept as historical planning record; for current truth see `docs/status/PROJECT_STATUS.md`, whose "Known Gaps" section is the live to-do list. A new beta target date has not been set.
+> **Superseded 2026-09-15.** This is historical planning record. The live roadmap is
+> GitHub Project 3 and its release milestones: v0.1.0 is one unattended 20 m day through
+> Jeremy's SpyServer (the MVP); v0.2.0 repeats it with an Airspy HF+ connected to the
+> laptop; v0.3.0 repeats it through radio audio-in; v0.4.0 adds transmission; v1.0.0
+> validates the easiest-workflow and strongest-decoder claims with other operators.
+> Do not use the priority list or dates below to choose current work.
 
 **Original Target Date:** 2026-01-31 (lapsed; see banner)
 **Required for Beta:** 90-95% complete (working decode/transmit flows)

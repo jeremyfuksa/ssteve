@@ -2,7 +2,7 @@
 
 A modern SSTV (Slow-Scan Television) application for amateur radio operators.
 
-SSTeVe is built as a headless Python core engine — SSTV decoding and encoding (Scottie, Martin, Robot modes), real-time audio I/O, PTT control, FSKID, and smart features — fronted by a FastAPI REST + WebSocket server. A native desktop app (`sstv_desktop/`, Tauri/React) is planned on top of that API.
+SSTeVe is built as a headless Python core engine — SSTV decoding and encoding (Scottie, Martin, Robot modes), real-time audio I/O, PTT control, FSKID, and smart features — fronted by a FastAPI REST + WebSocket server and a Tauri/React desktop receive shell in `sstv_desktop/`.
 
 ## Quickstart
 

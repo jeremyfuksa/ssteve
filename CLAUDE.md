@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-**SSTeVe** is a modern SSTV (Slow-Scan Television) application for amateur radio operators. The repo contains a headless Python core engine (DSP, encode/decode, audio I/O, PTT, FastAPI server) and a placeholder for a future desktop shell.
+**SSTeVe** is a modern SSTV (Slow-Scan Television) application for amateur radio operators. The repo contains a headless Python core engine (DSP, encode/decode, audio I/O, PTT, FastAPI server) and a Tauri/React desktop receive shell.
 
 **Layout:**
 
@@ -14,7 +14,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - `scripts/` — utilities (`export_api_docs.py`, `test_websocket.py`)
   - `templates/` — smart-reply templates
   - `alembic.ini` — Alembic config (migrations live in `src/sstv_core/database/migrations/`)
-- `sstv_desktop/` — placeholder only (README, no code yet); future Tauri/React shell
+- `sstv_desktop/` — Tauri/React shell; currently receives through SpyServer, renders live scanlines/waterfall, and owns the bundled engine sidecar
 - `docs/` — specifications and status (see "Docs to Reference" below)
 - `.claude/agents/ssteve-backend-dev.md` — the one repo-defined agent (Python backend work)
 
@@ -95,7 +95,8 @@ activity instrument (canvas, waterfall, controls, a subordinate transmit home) w
 elastic log region taking the remainder. Receive is the default posture and transmit
 borrows the canvas. See
 `docs/superpowers/specs/2026-08-21-single-window-activity-log-design.md` before any UI
-work. `sstv_desktop/` is still empty — nothing is built.
+work. The first receive shell is built in `sstv_desktop/`; v0.1.0 now closes only
+after the unattended SpyServer day-capture MVP proof recorded in GitHub epic #142.
 
 **Three visual directions have been deleted, and none may be recovered from git
 history.** Two contradictory palette/typography specs went on 2026-08-05

@@ -22,9 +22,10 @@ unenforced rules are the ones to suspect first when reality disagrees.
 | What changed for a user? | `CHANGELOG.md` |
 | Is this branch finished? | It does not exist — merged branches are deleted |
 
-Where two objects could answer the same question, one of them is wrong. The
-`blocked: frontend` label is the one survivor of the old scheme: it marks work
-that cannot start until the shell renders, and it goes away when v0.1.0 ships.
+Where two objects could answer the same question, one of them is wrong. The old
+`blocked: frontend` label was retired on 2026-09-15 once the shell rendered.
+Deferred validation now carries its release milestone and Horizon directly; it is no
+longer described as blocked by a condition that has already cleared.
 
 ## 1. File an issue first
 
@@ -104,10 +105,18 @@ bar rather than a list in prose that nothing can read.
 
 | Milestone | One sentence |
 | --- | --- |
-| `v0.1.0` | Listen to a SpyServer: the first bundled app, receive-only. |
-| `v0.2.0` | Your own radio: sound-card receive and transmit, PTT, local USB SDR. |
-| `v0.3.0` | The log: QSO logging, reception reports, ADIF, MMSSTV import. |
-| `v1.0.0` | Beta: calibration and validation against real use, signed installers. |
+| `v0.1.0` | **MVP:** one unattended 20 m day through Jeremy's SpyServer, with every candidate accounted for and replayable evidence retained. |
+| `v0.2.0` | Repeat the one-day 20 m proof with an Airspy HF+ connected directly to the laptop. |
+| `v0.3.0` | Repeat the one-day receive proof from a conventional radio connected to audio input. |
+| `v0.4.0` | Transmit safely from the radio audio/PTT path and verify on-air interoperability. |
+| `v1.0.0` | Public beta: validate the easiest-workflow and strongest-decoder claims with other operators. |
+
+Each receive milestone uses the same evidence shape: a declared 24-hour window,
+segmented replayable capture, a candidate manifest whose counts reconcile, decoded
+images and logs, receiver/configuration metadata, and the exact app revision. A
+milestone does not close because the process stayed alive; every candidate ends as a
+correct decode, a named unsupported mode, a false detection, an incomplete signal, a
+stream failure, or a decoder failure.
 
 If you cannot say what a release is in one sentence, it is too big.
 

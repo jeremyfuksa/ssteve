@@ -226,15 +226,16 @@ class TestDecodeStartRequest:
             DecodeStartRequest(callsign="W1AW@")  # Invalid characters
 
     def test_timeout_validation(self):
-        """Timeout must be 10-3600 seconds."""
+        """Timeout must be 10 seconds through one unattended day."""
         with pytest.raises(ValidationError):
             DecodeStartRequest(timeout_seconds=5)  # Too short
 
         with pytest.raises(ValidationError):
-            DecodeStartRequest(timeout_seconds=3601)  # Too long
+            DecodeStartRequest(timeout_seconds=86401)  # More than one day
 
         req = DecodeStartRequest(timeout_seconds=300)
         assert req.timeout_seconds == 300
+        assert DecodeStartRequest(timeout_seconds=86400).timeout_seconds == 86400
 
 
 class TestDecodeStartResponse:

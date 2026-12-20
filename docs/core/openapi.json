@@ -643,7 +643,8 @@
         "enum": [
           "audio",
           "spyserver",
-          "file"
+          "file",
+          "sample"
         ],
         "title": "DecodeSource",
         "type": "string"
@@ -683,6 +684,19 @@
             ],
             "description": "Operator callsign (for QSO logging)",
             "title": "Callsign"
+          },
+          "capture_directory": {
+            "anyOf": [
+              {
+                "maxLength": 1024,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional evidence directory; a timestamped default is used when omitted",
+            "title": "Capture Directory"
           },
           "device_id": {
             "anyOf": [
@@ -735,11 +749,25 @@
             ],
             "description": "SSTV mode (null for auto-detect)"
           },
+          "preserve_evidence": {
+            "default": false,
+            "description": "SpyServer only: keep atomic WAV segments and a reconciled candidate manifest",
+            "title": "Preserve Evidence",
+            "type": "boolean"
+          },
           "save_image": {
             "default": true,
             "description": "Save decoded image to library",
             "title": "Save Image",
             "type": "boolean"
+          },
+          "segment_seconds": {
+            "default": 900.0,
+            "description": "Bounded WAV segment length when preserve_evidence is enabled",
+            "maximum": 3600.0,
+            "minimum": 60.0,
+            "title": "Segment Seconds",
+            "type": "number"
           },
           "source": {
             "$ref": "#/components/schemas/DecodeSource",
@@ -749,7 +777,7 @@
           "timeout_seconds": {
             "anyOf": [
               {
-                "maximum": 3600.0,
+                "maximum": 86400.0,
                 "minimum": 10.0,
                 "type": "integer"
               },
@@ -2209,6 +2237,98 @@
         "title": "SerialPort",
         "type": "object"
       },
+      "SpyServerTestRequest": {
+        "description": "Unsaved receiver values to prove before first-run setup accepts them.",
+        "properties": {
+          "frequency_hz": {
+            "default": 14230000,
+            "maximum": 4294967295.0,
+            "minimum": 0.0,
+            "title": "Frequency Hz",
+            "type": "integer"
+          },
+          "gain": {
+            "anyOf": [
+              {
+                "maximum": 63.0,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Gain"
+          },
+          "host": {
+            "maxLength": 253,
+            "minLength": 1,
+            "title": "Host",
+            "type": "string"
+          },
+          "port": {
+            "default": 5555,
+            "maximum": 65535.0,
+            "minimum": 1.0,
+            "title": "Port",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "host"
+        ],
+        "title": "SpyServerTestRequest",
+        "type": "object"
+      },
+      "SpyServerTestResponse": {
+        "description": "Handshake, tuning and sample-flow proof for a SpyServer.",
+        "properties": {
+          "can_control": {
+            "title": "Can Control",
+            "type": "boolean"
+          },
+          "maximum_frequency_hz": {
+            "title": "Maximum Frequency Hz",
+            "type": "integer"
+          },
+          "maximum_gain_index": {
+            "title": "Maximum Gain Index",
+            "type": "integer"
+          },
+          "minimum_frequency_hz": {
+            "title": "Minimum Frequency Hz",
+            "type": "integer"
+          },
+          "receiver_identity": {
+            "title": "Receiver Identity",
+            "type": "string"
+          },
+          "sample_rate": {
+            "title": "Sample Rate",
+            "type": "integer"
+          },
+          "samples_received": {
+            "title": "Samples Received",
+            "type": "integer"
+          },
+          "success": {
+            "default": true,
+            "title": "Success",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "receiver_identity",
+          "sample_rate",
+          "can_control",
+          "minimum_frequency_hz",
+          "maximum_frequency_hz",
+          "maximum_gain_index",
+          "samples_received"
+        ],
+        "title": "SpyServerTestResponse",
+        "type": "object"
+      },
       "TemplateFieldInfo": {
         "description": "Template field metadata.",
         "properties": {
@@ -2835,6 +2955,49 @@
         ]
       }
     },
+    "/api/v1/config/test-spyserver": {
+      "post": {
+        "description": "Prove handshake, tuning permission and sample flow before saving.",
+        "operationId": "test_spyserver_api_v1_config_test_spyserver_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SpyServerTestRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SpyServerTestResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Test Spyserver",
+        "tags": [
+          "Config",
+          "config"
+        ]
+      }
+    },
     "/api/v1/decode/detect_mode": {
       "post": {
         "description": "Detect SSTV mode from sync pulse timing.\n\nUsed when VIS code detection fails or returns low confidence.\nAnalyzes audio for sync timing patterns and suggests most likely SSTV mode.\n\nReturns:\n    - Detected mode (if confidence >= 0.70)\n    - Confidence score\n    - Measured inter-pulse intervals\n    - Expected interval for detected mode\n    - Top 3 alternative mode suggestions\n    - User-friendly suggestion message\n\nRaises:\n    400 Bad Request: If neither session_id nor audio_file provided\n    404 Not Found: If session_id not found\n    500 Internal Server Error: If analysis fails",
@@ -2872,6 +3035,29 @@
           }
         },
         "summary": "Detect Mode",
+        "tags": [
+          "Decode",
+          "decode"
+        ]
+      }
+    },
+    "/api/v1/decode/sample": {
+      "post": {
+        "description": "Replay the bundled off-air sample through the exact live pipeline.",
+        "operationId": "start_sample_decode_api_v1_decode_sample_post",
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DecodeStartResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Start Sample Decode",
         "tags": [
           "Decode",
           "decode"

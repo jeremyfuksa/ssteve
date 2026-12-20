@@ -15,9 +15,11 @@ import {
   locateEngine,
   patchConfig,
   startFileDecode,
+  startSampleDecode,
   startSpyServerDecode,
   decodeStatus,
   stopDecode,
+  testSpyServer,
   watchApp,
   watchSession,
   type Band,
@@ -26,6 +28,7 @@ import {
   type Propagation,
   type ScanlineUpdate,
   type SpectrumUpdate,
+  type SpyServerTestResult,
 } from "./core";
 import { Canvas } from "./Canvas";
 import { Waterfall } from "./Waterfall";
@@ -59,6 +62,12 @@ type Posture =
   // own posture so it does not read in alarm red all day.
   | { kind: "nothing"; message: string; action: string | null };
 
+type AfcState =
+  | { kind: "idle" }
+  | { kind: "searching" }
+  | { kind: "locked"; offsetHz: number; appliedHz: number; applied: boolean }
+  | { kind: "failed" };
+
 /** Times are shown in UTC, which is what amateur radio logs in — and what the
  *  engine stores. Marked as such, because a bare "2:14" that is neither the
  *  operator's clock nor obviously not it is the worst of both. */
@@ -87,6 +96,10 @@ export default function App() {
   const [engineAction, setEngineAction] = useState<string | null>(null);
   const [gain, setGain] = useState(1);
   const [squelch, setSquelch] = useState(false);
+  const [autoAfc, setAutoAfc] = useState(true);
+  const [afcRange, setAfcRange] = useState(100);
+  const [afc, setAfc] = useState<AfcState>({ kind: "idle" });
+  const afcRef = useRef<AfcState>({ kind: "idle" });
   // Why the last adjustment did not take, when it did not.
   const [adjustment, setAdjustment] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -134,6 +147,9 @@ export default function App() {
         // engine does for a SpyServer and silently disagreed with it for
         // anything else. Read the saved setting like the gain beside it.
         setSquelch(loaded.auto_squelch ?? false);
+        setAutoAfc(loaded.auto_afc ?? true);
+        setAfcRange(loaded.afc_range_hz ?? 100);
+        if (!loaded.spyserver_host) setSettingsOpen(true);
         await refreshImages();
         stopWatching = watchApp(
           (event) => {
@@ -215,6 +231,18 @@ export default function App() {
       // nothing.
       return;
     }
+    const reconciledAfc: AfcState = status.afc_locked
+      ? {
+          kind: "locked",
+          offsetHz: status.frequency_offset_hz ?? 0,
+          appliedHz: status.afc_correction_applied_hz ?? 0,
+          applied: Math.abs(status.afc_correction_applied_hz ?? 0) > 0.01,
+        }
+      : status.state === "decoding"
+        ? { kind: "searching" }
+        : afcRef.current;
+    afcRef.current = reconciledAfc;
+    setAfc(reconciledAfc);
     if (status.state === "listening" || status.state === "decoding") return;
 
     if (status.state === "completed") {
@@ -260,6 +288,8 @@ export default function App() {
   const begin = async (start: () => Promise<{ session_id: string }>) => {
     setScanline(null);
     setCompletedUrl(null);
+    afcRef.current = { kind: "searching" };
+    setAfc(afcRef.current);
     try {
       const started = await start();
       setSession(started.session_id);
@@ -281,19 +311,37 @@ export default function App() {
               break;
             case "scanline_update":
               setScanline(event);
+              if (event.afc_locked) {
+                const locked: AfcState = {
+                  kind: "locked",
+                  offsetHz: event.frequency_offset_hz ?? 0,
+                  appliedHz: event.afc_correction_applied_hz ?? 0,
+                  applied: Math.abs(event.afc_correction_applied_hz ?? 0) > 0.01,
+                };
+                afcRef.current = locked;
+                setAfc(locked);
+              }
               break;
             case "decode_complete": {
-              setPosture({
-                kind: "complete",
-                imageId: event.image_id,
-                mode: event.mode,
-                rsv: event.rsv_report,
-                fskid: event.fskid_detected
-                  ? event.fskid_checksum_valid
-                    ? "verified"
-                    : "unverified"
-                  : null,
-              });
+              if (afcRef.current.kind === "searching") {
+                afcRef.current = { kind: "failed" };
+                setAfc(afcRef.current);
+              }
+              setPosture(
+                event.listening_continues
+                  ? { kind: "listening", since: Date.now() }
+                  : {
+                      kind: "complete",
+                      imageId: event.image_id,
+                      mode: event.mode,
+                      rsv: event.rsv_report,
+                      fskid: event.fskid_detected
+                        ? event.fskid_checksum_valid
+                          ? "verified"
+                          : "unverified"
+                        : null,
+                    },
+              );
               if (event.image_id) {
                 setCompletedUrl(imageUrl(`/api/v1/images/${event.image_id}/file`));
               }
@@ -309,7 +357,8 @@ export default function App() {
             case "error": {
               const failure = event;
               setPosture(
-                failure.error_code === "NOTHING_HEARD"
+                failure.error_code === "NOTHING_HEARD" ||
+                  failure.error_code === "CAPTURE_COMPLETE"
                   ? {
                       kind: "nothing",
                       message: failure.message,
@@ -322,6 +371,10 @@ export default function App() {
                       code: failure.error_code,
                     },
               );
+              if (afcRef.current.kind === "searching") {
+                afcRef.current = { kind: "failed" };
+                setAfc(afcRef.current);
+              }
               break;
             }
             // Reached only in v0.2, when this window can transmit. Named
@@ -408,7 +461,7 @@ export default function App() {
     }
   };
 
-  const listen = () => begin(() => startSpyServerDecode(band, 3600));
+  const listen = () => begin(() => startSpyServerDecode(band, 24 * 60 * 60));
   const replay = (filePath: string) => begin(() => startFileDecode(filePath));
 
   const stop = async () => {
@@ -445,6 +498,8 @@ export default function App() {
     setSession(null);
     setPosture({ kind: "idle" });
     setLevelDb(null);
+    afcRef.current = { kind: "idle" };
+    setAfc(afcRef.current);
   };
 
   // Stop, not Listen, while the engine may still hold the session. Offering
@@ -512,7 +567,12 @@ export default function App() {
     // The engine has the last word on what the decode is using.
     if (answer.applied.input_gain !== undefined) setGain(answer.applied.input_gain);
     if (answer.applied.auto_squelch !== undefined) setSquelch(answer.applied.auto_squelch);
-    setAdjustment(null);
+    if (answer.applied.auto_afc !== undefined) setAutoAfc(answer.applied.auto_afc);
+    if (answer.applied.afc_range_hz !== undefined) setAfcRange(answer.applied.afc_range_hz);
+    const refused = Object.entries(changes).some(
+      ([key, value]) => answer.applied[key as keyof DecodeAdjustment] !== value,
+    );
+    setAdjustment(refused ? "The engine clamped or refused that AFC setting; the value shown is in force." : null);
   };
 
   const pushGain = (value: number) =>
@@ -520,6 +580,12 @@ export default function App() {
 
   const pushSquelch = (value: boolean) =>
     push({ auto_squelch: value }, () => setSquelch(value));
+
+  const pushAutoAfc = (value: boolean) =>
+    push({ auto_afc: value }, () => setAutoAfc(value));
+
+  const pushAfcRange = (value: number) =>
+    push({ afc_range_hz: value }, () => setAfcRange(value));
 
   const host = config?.spyserver_host ?? "";
   const mine = (config?.spyserver_my_stations ?? []).some(
@@ -599,6 +665,35 @@ export default function App() {
             />
             Squelch
           </label>
+          <label className="control checkbox">
+            <input
+              type="checkbox"
+              checked={autoAfc}
+              onChange={(event) => void pushAutoAfc(event.target.checked)}
+            />
+            Auto AFC
+          </label>
+          <label className="control afc-range">
+            Range
+            <input
+              type="range"
+              min={25}
+              max={300}
+              step={25}
+              value={afcRange}
+              onChange={(event) => void pushAfcRange(Number(event.target.value))}
+            />
+            <span className="mono value">±{afcRange} Hz</span>
+          </label>
+          <span className={`afc-state ${afc.kind}`} role="status">
+            {afc.kind === "idle" && "AFC idle"}
+            {afc.kind === "searching" && "AFC searching"}
+            {afc.kind === "failed" && "AFC failed"}
+            {afc.kind === "locked" &&
+              (afc.applied
+                ? `AFC ${1200 + afc.offsetHz >= 0 ? (1200 + afc.offsetHz).toFixed(1) : "—"} Hz · ${afc.appliedHz >= 0 ? "+" : ""}${afc.appliedHz.toFixed(1)} applied`
+                : `AFC ${1200 + afc.offsetHz >= 0 ? (1200 + afc.offsetHz).toFixed(1) : "—"} Hz · measured, not applied`)}
+          </span>
           {adjustment && (
             <span className="control-note" role="status">
               {adjustment}
@@ -693,9 +788,14 @@ export default function App() {
       {settingsOpen && config && (
         <Settings
           config={config}
+          required={!config.spyserver_host}
           onReplay={(path) => {
             setSettingsOpen(false);
             void replay(path);
+          }}
+          onSample={() => {
+            setSettingsOpen(false);
+            void begin(startSampleDecode);
           }}
           onClose={() => setSettingsOpen(false)}
           onSaved={(saved) => {
@@ -913,14 +1013,18 @@ function Viewer({ row, onClose }: { row: ImageRow; onClose: () => void }) {
 
 function Settings({
   config,
+  required,
   onClose,
   onSaved,
   onReplay,
+  onSample,
 }: {
   config: Config;
+  required: boolean;
   onClose: () => void;
   onSaved: (config: Config) => void;
   onReplay: (filePath: string) => void;
+  onSample: () => void;
 }) {
   const [host, setHost] = useState(config.spyserver_host);
   const [port, setPort] = useState(config.spyserver_port);
@@ -942,6 +1046,38 @@ function Settings({
   const [saving, setSaving] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   const [recording, setRecording] = useState("");
+  const [testing, setTesting] = useState(false);
+  const [connection, setConnection] = useState<SpyServerTestResult | null>(null);
+  const [receiverTested, setReceiverTested] = useState(Boolean(config.spyserver_host));
+
+  const changed = () => {
+    setConnection(null);
+    setReceiverTested(false);
+    setProblem(null);
+  };
+
+  const testConnection = async () => {
+    setTesting(true);
+    setConnection(null);
+    setProblem(null);
+    try {
+      const result = await testSpyServer({
+          host: host.trim(),
+          port,
+          frequency_hz: Math.round(Number(frequencyKHz) * 1000),
+          gain: gainIndex === "" ? null : Number(gainIndex),
+        });
+      setConnection(result);
+      setReceiverTested(true);
+    } catch (error) {
+      const failure = error as CoreError;
+      setProblem(
+        `${failure.message}${failure.suggestedAction ? ` ${failure.suggestedAction}` : ""}`,
+      );
+    } finally {
+      setTesting(false);
+    }
+  };
 
   const save = async () => {
     setSaving(true);
@@ -968,19 +1104,30 @@ function Settings({
   };
 
   return (
-    <div className="scrim" onClick={onClose}>
+    <div className="scrim" onClick={required ? undefined : onClose}>
       <div className="panel" onClick={(event) => event.stopPropagation()}>
         <h2>Receiver</h2>
         <label>
           SpyServer host
-          <input value={host} onChange={(event) => setHost(event.target.value)} placeholder="airspy.local" />
+          <input
+            value={host}
+            onChange={(event) => {
+              setHost(event.target.value);
+              changed();
+            }}
+            placeholder="airspy.local"
+            autoFocus={required}
+          />
         </label>
         <label>
           Port
           <input
             type="number"
             value={port}
-            onChange={(event) => setPort(Number(event.target.value))}
+            onChange={(event) => {
+              setPort(Number(event.target.value));
+              changed();
+            }}
           />
         </label>
         <label>
@@ -990,7 +1137,10 @@ function Settings({
             min={0}
             step={0.1}
             value={frequencyKHz}
-            onChange={(event) => setFrequencyKHz(event.target.value)}
+            onChange={(event) => {
+              setFrequencyKHz(event.target.value);
+              changed();
+            }}
           />
         </label>
         <p className="note">
@@ -1023,7 +1173,10 @@ function Settings({
             max={63}
             value={gainIndex}
             placeholder="automatic"
-            onChange={(event) => setGainIndex(event.target.value)}
+            onChange={(event) => {
+              setGainIndex(event.target.value);
+              changed();
+            }}
           />
         </label>
         <label className="checkbox">
@@ -1034,6 +1187,20 @@ function Settings({
           Pictures heard at someone else's receiver are logged as remote receptions and never
           exported as contacts.
         </p>
+        <div className="connection-test">
+          <button
+            onClick={() => void testConnection()}
+            disabled={testing || !host.trim()}
+          >
+            {testing ? "Testing…" : "Test connection"}
+          </button>
+          {connection && (
+            <p className="success" role="status">
+              Connected to {connection.receiver_identity}; tuned, controllable, and receiving
+              samples at {connection.sample_rate.toLocaleString()} Hz.
+            </p>
+          )}
+        </div>
         {problem && <p className="failed">{problem}</p>}
         <h2>Pictures</h2>
         <label>
@@ -1051,6 +1218,13 @@ function Settings({
         </p>
 
         <h2>Replay a recording</h2>
+        <p className="note">
+          No radio yet? The bundled off-air sample uses the same live decoder and writes a
+          sample-labelled log entry.
+        </p>
+        <div className="actions">
+          <button onClick={onSample}>Try a sample decode</button>
+        </div>
         <label>
           Path on this machine
           <input
@@ -1070,8 +1244,12 @@ function Settings({
         </div>
 
         <div className="actions">
-          <button onClick={onClose}>Cancel</button>
-          <button className="primary" onClick={save} disabled={saving || !host.trim()}>
+          {!required && <button onClick={onClose}>Cancel</button>}
+          <button
+            className="primary"
+            onClick={save}
+            disabled={saving || !host.trim() || !receiverTested}
+          >
             {saving ? "Saving…" : "Save receiver"}
           </button>
         </div>

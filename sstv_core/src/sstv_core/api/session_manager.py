@@ -6,8 +6,9 @@ after 5 minutes of inactivity.
 """
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
-from typing import Optional
+from typing import Any, Optional
 from uuid import UUID, uuid4
 
 from sstv_core.api.models import DecodeState, TransmitState
@@ -289,6 +290,38 @@ class SessionManager:
             # Clear active session if terminal state
             if session.is_terminal_state() and self._active_decode_id == session_id:
                 self._active_decode_id = None
+
+    async def finalize_decode_state(
+        self,
+        session_id: UUID,
+        state: DecodeState,
+        metadata: dict,
+        emit: Callable[[], Awaitable[Any]],
+    ) -> bool:
+        """Record, emit once, then release a terminal decode atomically.
+
+        A cleanup may have removed an expired in-memory session just as its
+        receive task discovers a stream failure. Recreate a terminal
+        tombstone in that case: losing the live bookkeeping must never lose
+        the reason the headline path stopped.
+        """
+        async with self._lock:
+            session = self._decode_sessions.get(session_id)
+            if session is None:
+                session = SessionData(session_id, "decode")
+                self._decode_sessions[session_id] = session
+            if session.metadata.get("terminal_event_emitted"):
+                return False
+            session.state = state.value
+            session.metadata.update(metadata)
+            session.update_activity()
+            try:
+                await emit()
+            finally:
+                session.metadata["terminal_event_emitted"] = True
+                if self._active_decode_id == session_id:
+                    self._active_decode_id = None
+            return True
 
     async def update_transmit_state(
         self, tx_id: UUID, state: TransmitState, metadata: dict | None = None

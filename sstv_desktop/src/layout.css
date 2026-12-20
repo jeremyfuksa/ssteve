@@ -202,6 +202,24 @@
   accent-color: var(--signal);
 }
 
+.control.afc-range input[type="range"] {
+  width: 72px;
+}
+
+.afc-state {
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.afc-state.locked {
+  color: var(--signal);
+}
+
+.afc-state.failed {
+  color: var(--alert);
+}
+
 .control .value {
   color: var(--text);
   min-width: 48px;
@@ -222,6 +240,19 @@
   font-size: 12px;
   max-width: 34ch;
   line-height: 1.3;
+}
+
+.connection-test {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  margin: 8px 0 12px;
+}
+
+.connection-test .success {
+  color: var(--signal);
+  margin: 0;
+  font-size: 12px;
 }
 
 .status {

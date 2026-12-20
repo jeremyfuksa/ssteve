@@ -22,6 +22,11 @@ SRC = PROJECT / "src"
 datas = [
     (str(SRC / "sstv_core" / "database" / "migrations"), "sstv_core/database/migrations"),
     (str(PROJECT / "templates"), "templates"),
+    (
+        str(PROJECT / "tests" / "reference" / "audio" / "offair" /
+            "cap1_010666s_martin_m2.wav"),
+        "sstv_core/samples",
+    ),
 ]
 
 # Smart-reply templates and anything else a package carries as data.

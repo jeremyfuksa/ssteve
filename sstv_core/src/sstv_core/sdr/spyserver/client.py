@@ -75,6 +75,22 @@ class StreamStalledError(SpyServerError):
         )
 
 
+class NameResolutionError(SpyServerError):
+    """The configured hostname could not be resolved."""
+
+
+class ConnectionRejectedError(SpyServerError):
+    """A host answered but nothing accepted the configured port."""
+
+
+class ProtocolMismatchError(SpyServerError):
+    """The peer is reachable but not a compatible SpyServer."""
+
+
+class TuningUnsupportedError(SpyServerError):
+    """The receiver cannot grant or honor the requested tuning."""
+
+
 class _PeerClosedError(SpyServerError):
     """The server hung up.
 
@@ -221,10 +237,20 @@ class SpyServerClient:
             self._sock.sendall(p.build_hello(self._client_name))
         except SpyServerError:
             raise
+        except socket.gaierror as exc:
+            raise NameResolutionError(
+                f"I couldn't find the host {self._host}.",
+                suggested_action="Check the hostname and your DNS or local network.",
+            ) from exc
+        except ConnectionRefusedError as exc:
+            raise ConnectionRejectedError(
+                f"I couldn't reach the SpyServer at {self._host}:{self._port}.",
+                suggested_action="The host answered, so check the port and start SpyServer.",
+            ) from exc
         except OSError as exc:
             raise SpyServerError(
                 f"I couldn't reach the SpyServer at {self._host}:{self._port}.",
-                suggested_action="Check the host and port, and that the server is running.",
+                suggested_action="Check the host, port, and network, then try again.",
             ) from exc
 
         while self._device_info is None or self._client_sync is None:
@@ -248,14 +274,14 @@ class SpyServerClient:
         if (theirs >> 24) != (ours >> 24) or ((theirs >> 16) & 0xFF) != (
             (ours >> 16) & 0xFF
         ):
-            raise SpyServerError(
+            raise ProtocolMismatchError(
                 f"This server speaks protocol version {theirs:#x}, and I speak "
                 f"{ours:#x}.",
                 suggested_action="Try a server running a current SpyServer build.",
             )
 
     def _mistune_error(self, requested: int, actual: int) -> SpyServerError:
-        return SpyServerError(
+        return TuningUnsupportedError(
             f"I asked for {requested} Hz but the server put me on {actual} Hz.",
             suggested_action=(
                 "This server may be locked to one frequency by its owner."
@@ -273,7 +299,7 @@ class SpyServerClient:
         """
         sync = self._client_sync
         if sync is None:
-            raise SpyServerError(
+            raise TuningUnsupportedError(
                 "I'm not connected yet.", suggested_action="Connect first."
             )
         # The range check needs no cooperation from the server, so it is

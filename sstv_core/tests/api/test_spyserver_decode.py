@@ -430,6 +430,36 @@ class TestStreamDiesMidListen:
         finally:
             session_manager.reset()
 
+    @pytest.mark.asyncio
+    async def test_cleanup_cannot_erase_the_terminal_event(
+        self, dsp, broadcasts
+    ):
+        """Deterministically reproduce cleanup winning before completion.
+
+        The old regression only appeared in the serial full suite because
+        timing decided whether the session vanished before the done callback
+        ran. Remove it deliberately here; terminal finalization must restore a
+        status tombstone and still emit exactly one reason.
+        """
+        session = await session_manager.create_decode_session(metadata={})
+        session_id = session.session_id
+        dsp._sdr_sources[session_id] = SimpleNamespace(
+            stream_failure=StreamStalledError()
+        )
+        dsp._rx_managers[session_id] = SimpleNamespace(get_unsupported_mode=lambda: None)
+        completed = asyncio.get_running_loop().create_future()
+        completed.set_result(None)
+
+        session_manager.reset()
+        await dsp._handle_decode_complete(session_id, completed)
+
+        restored = await session_manager.get_decode_session(session_id)
+        assert restored is not None
+        assert restored.state == DecodeState.FAILED.value
+        events = [event for event in broadcasts if event.get("event_type") == "error"]
+        assert [event["error_code"] for event in events] == ["STREAM_STALLED"]
+        session_manager.reset()
+
 
 class TestRoute:
     def test_route_forwards_source_and_tuning(self, mock_dsp_manager):

@@ -8,6 +8,7 @@ Implementing those is the whole seam; the decode stack is unchanged.
 from __future__ import annotations
 
 import logging
+import os
 import time
 from collections.abc import Callable
 from typing import Protocol
@@ -17,6 +18,7 @@ import numpy as np
 from sstv_core.audio.gain import apply_input_gain
 from sstv_core.audio.ring_buffer import AudioRingBuffer
 from sstv_core.audio.stream_manager import AudioLevels
+from sstv_core.evidence import CaptureManifest, SegmentedAudioRecorder
 from sstv_core.sdr.audio_recorder import AudioRecorder
 from sstv_core.sdr.audio_stream import AudioMonitorServer
 from sstv_core.sdr.demodulator import TARGET_RATE, USBDemodulator
@@ -133,6 +135,8 @@ class SpyServerSource:
         client: _Client | None = None,
         monitor_port: int | None = None,
         record_path: str | None = None,
+        capture_dir: str | None = None,
+        segment_seconds: float = 900.0,
     ) -> None:
         self._host = host
         self._port = port
@@ -143,7 +147,9 @@ class SpyServerSource:
         self._monitor_port = monitor_port
         self._monitor: AudioMonitorServer | None = None
         self._record_path = record_path
-        self._recorder: AudioRecorder | None = None
+        self._capture_dir = capture_dir
+        self._segment_seconds = segment_seconds
+        self._recorder: AudioRecorder | SegmentedAudioRecorder | None = None
         # What we actually sent, once connect() has told us the ladder.
         # Read by the CLI so it can report the derived number rather than
         # "None".
@@ -185,14 +191,14 @@ class SpyServerSource:
         return self._monitor
 
     @property
-    def audio_recorder(self) -> AudioRecorder | None:
+    def audio_recorder(self) -> AudioRecorder | SegmentedAudioRecorder | None:
         """The recorder, once started, so the CLI can report what it wrote.
 
         Outlives stop_input(): see close_recording().
         """
         return self._recorder
 
-    def close_recording(self) -> AudioRecorder | None:
+    def close_recording(self) -> AudioRecorder | SegmentedAudioRecorder | None:
         """End the recording and hand back the recorder that made it.
 
         Separate from stop_input() because the lifetimes differ: input stops
@@ -208,6 +214,12 @@ class SpyServerSource:
             recorder.stop()
         except Exception:
             logger.debug("Audio recorder teardown failed", exc_info=True)
+        if isinstance(recorder, SegmentedAudioRecorder):
+            recorder.manifest.close()
+        # RXManager's per-picture finally leaves a recording stream open.
+        # Closing the recorder marks the session boundary, so now release
+        # the radio connection as well.
+        self.stop_input()
         return recorder
 
     @property
@@ -292,6 +304,12 @@ class SpyServerSource:
         to select. The signature matches AudioStreamManager.start_input so
         the duck type is drop-in.
         """
+        # A recording session spans pictures. RXManager calls start/stop once
+        # per picture; reconnecting here would punch a hole between a frame's
+        # tail (including FSKID) and the next VIS header.
+        if self._running and self._buffer is not None:
+            return
+
         client = self._client
         if client is None:
             if not self._host:
@@ -339,6 +357,31 @@ class SpyServerSource:
                 recorder = AudioRecorder(self._record_path, self.sample_rate)
                 recorder.start()
                 self._recorder = recorder
+            if self._capture_dir is not None and self._recorder is None:
+                from sstv_core import __version__
+
+                info = getattr(client, "device_info", None)
+                identity = (
+                    f"device_type={getattr(info, 'device_type', 'unknown')};"
+                    f"serial={getattr(info, 'device_serial', 'unknown')}"
+                )
+                manifest = CaptureManifest(
+                    self._capture_dir,
+                    {
+                        "kind": "spyserver" if self._host else "usb",
+                        "endpoint": f"{self._host}:{self._port}" if self._host else "local USB",
+                        "identity": identity,
+                        "frequency_hz": self._frequency_hz,
+                        "sample_rate": self.sample_rate,
+                        "gain": gain,
+                        "software_revision": os.environ.get("SSTVE_REVISION", __version__),
+                    },
+                )
+                segmented = SegmentedAudioRecorder(
+                    manifest, self.sample_rate, segment_seconds=self._segment_seconds
+                )
+                segmented.start()
+                self._recorder = segmented
             self._last_iq_at = time.monotonic()
             self._running = True
             client.start_streaming(self._on_iq, gain=gain)
@@ -459,6 +502,10 @@ class SpyServerSource:
         calls this from a finally block. A teardown failure lands in
         stream_failure instead.
         """
+        if self._recorder is not None and self._running:
+            # A recording is session-scoped; RXManager is picture-scoped.
+            # close_recording() detaches it before requesting final teardown.
+            return
         # Latch the client's error and drop count before the handle goes
         # away, so a stream that dropped is still reportable afterwards.
         _ = self.stream_failure

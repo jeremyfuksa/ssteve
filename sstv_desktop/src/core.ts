@@ -109,6 +109,8 @@ export interface Config {
   input_gain_override?: number | null;
   auto_squelch?: boolean;
   squelch_threshold_db?: number;
+  auto_afc?: boolean;
+  afc_range_hz?: number;
 }
 
 export interface ImageRow {
@@ -182,6 +184,28 @@ export const getConfig = () => request<Config>("/config");
 export const patchConfig = (updates: Partial<Config>) =>
   request<Config>("/config", { method: "PATCH", body: JSON.stringify(updates) });
 
+export interface SpyServerTestResult {
+  success: boolean;
+  receiver_identity: string;
+  sample_rate: number;
+  can_control: boolean;
+  minimum_frequency_hz: number;
+  maximum_frequency_hz: number;
+  maximum_gain_index: number;
+  samples_received: number;
+}
+
+export const testSpyServer = (settings: {
+  host: string;
+  port: number;
+  frequency_hz: number;
+  gain: number | null;
+}) =>
+  request<SpyServerTestResult>("/config/test-spyserver", {
+    method: "POST",
+    body: JSON.stringify(settings),
+  });
+
 export interface StartedSession {
   session_id: string;
   state: DecodeState;
@@ -204,6 +228,8 @@ export const startSpyServerDecode = (band: Band | null, timeoutSeconds: number) 
       auto_detect: true,
       save_image: true,
       timeout_seconds: timeoutSeconds,
+      preserve_evidence: true,
+      segment_seconds: 900,
     }),
   });
 
@@ -218,6 +244,9 @@ export const startFileDecode = (filePath: string) =>
       timeout_seconds: 3600,
     }),
   });
+
+export const startSampleDecode = () =>
+  request<StartedSession>("/decode/sample", { method: "POST", body: "{}" });
 
 export const stopDecode = (sessionId: string) =>
   request<void>(`/decode/stop/${sessionId}`, { method: "POST" });
@@ -241,6 +270,9 @@ export interface DecodeStatus {
   scanlines_received: number;
   total_scanlines: number | null;
   vis_detected: boolean;
+  frequency_offset_hz: number | null;
+  afc_locked: boolean;
+  afc_correction_applied_hz: number | null;
 }
 
 export const decodeStatus = (sessionId: string) =>
@@ -250,6 +282,8 @@ export interface DecodeAdjustment {
   input_gain?: number;
   auto_squelch?: boolean;
   squelch_threshold_db?: number;
+  auto_afc?: boolean;
+  afc_range_hz?: number;
 }
 
 /** What the decode is using now, after the change.
@@ -337,6 +371,9 @@ export interface ScanlineUpdate {
   /** Each row is flat [r,g,b,...]; width is row.length / 3 (api/scanlines.py). */
   rgb_rows: number[][] | null;
   first_row: number | null;
+  frequency_offset_hz: number | null;
+  afc_locked: boolean;
+  afc_correction_applied_hz: number | null;
 }
 
 export interface DecodeComplete {
@@ -347,6 +384,7 @@ export interface DecodeComplete {
   rsv_report: string | null;
   fskid_detected: boolean | null;
   fskid_checksum_valid: boolean | null;
+  listening_continues: boolean;
 }
 
 export interface CoreErrorEvent {
