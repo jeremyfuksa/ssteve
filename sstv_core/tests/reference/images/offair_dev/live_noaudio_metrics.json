@@ -1,0 +1,50 @@
+[
+  {
+    "timestamp": "2026-09-13 00:16:09.985049",
+    "mode": "MartinM2",
+    "callsign": "VA2PGB",
+    "frequency_hz": null,
+    "rx_snr_db": 14.5,
+    "rsv_report": "573",
+    "fskid_detected": 1,
+    "fskid_confidence": 0.7207439461460349,
+    "decode_metrics": {
+      "peak_amplitude": 1.1482,
+      "noise_floor": 0.216521,
+      "snr_db": 14.5,
+      "vis_confidence": 0.983,
+      "vis_parity_valid": true,
+      "sync_pulse_jitter_ms": 109.481,
+      "afc_correction_hz": 13.2,
+      "slant_correction_applied": false,
+      "mean_scanline_quality": 0.905,
+      "scanline_count": 256,
+      "rx_quality_score": 0.905
+    },
+    "file": "20260913_kg5jj_va2pgb_martin_m2_live_noaudio.png"
+  },
+  {
+    "timestamp": "2026-09-13 02:12:07.306358",
+    "mode": "MartinM1",
+    "callsign": null,
+    "frequency_hz": null,
+    "rx_snr_db": 11.5,
+    "rsv_report": "562",
+    "fskid_detected": null,
+    "fskid_confidence": null,
+    "decode_metrics": {
+      "peak_amplitude": 1.2493,
+      "noise_floor": 0.33311,
+      "snr_db": 11.5,
+      "vis_confidence": 0.946,
+      "vis_parity_valid": true,
+      "sync_pulse_jitter_ms": 97.859,
+      "afc_correction_hz": 32.1,
+      "slant_correction_applied": false,
+      "mean_scanline_quality": 0.756,
+      "scanline_count": 256,
+      "rx_quality_score": 0.756
+    },
+    "file": "20260913_kg5jj_va2bbw_martin_m1_live_noaudio.png"
+  }
+]

@@ -70,6 +70,7 @@ class DecodeSource(str, Enum):
     AUDIO = "audio"
     SPYSERVER = "spyserver"
     FILE = "file"
+    SAMPLE = "sample"
 
 
 class ModeDetectionRequest(BaseModel):
@@ -565,6 +566,28 @@ class Configuration(BaseModel):
         return self
 
 
+class SpyServerTestRequest(BaseModel):
+    """Unsaved receiver values to prove before first-run setup accepts them."""
+
+    host: str = Field(min_length=1, max_length=253)
+    port: int = Field(default=5555, ge=1, le=65535)
+    frequency_hz: int = Field(default=14_230_000, ge=0, le=4_294_967_295)
+    gain: int | None = Field(default=None, ge=0, le=63)
+
+
+class SpyServerTestResponse(BaseModel):
+    """Handshake, tuning and sample-flow proof for a SpyServer."""
+
+    success: bool = True
+    receiver_identity: str
+    sample_rate: int
+    can_control: bool
+    minimum_frequency_hz: int
+    maximum_frequency_hz: int
+    maximum_gain_index: int
+    samples_received: int
+
+
 # ============================================================================
 # Decode Models
 # ============================================================================
@@ -583,7 +606,7 @@ class DecodeStartRequest(BaseModel):
     timeout_seconds: int | None = Field(
         default=300,
         ge=10,
-        le=3600,
+        le=86_400,
         description="Max listening duration in seconds (null for unlimited)"
     )
     save_image: bool = Field(
@@ -632,6 +655,23 @@ class DecodeStartRequest(BaseModel):
             "File only: a recording on the server's disk (WAV, FLAC, OGG), "
             "replayed in real time through the live pipeline"
         ),
+    )
+    preserve_evidence: bool = Field(
+        default=False,
+        description=(
+            "SpyServer only: keep atomic WAV segments and a reconciled candidate manifest"
+        ),
+    )
+    capture_directory: str | None = Field(
+        default=None,
+        max_length=1024,
+        description="Optional evidence directory; a timestamped default is used when omitted",
+    )
+    segment_seconds: float = Field(
+        default=900.0,
+        ge=60.0,
+        le=3600.0,
+        description="Bounded WAV segment length when preserve_evidence is enabled",
     )
 
     @field_validator("callsign")
@@ -1158,6 +1198,8 @@ class ScanlineUpdateEvent(BaseModel):
     )
     snr_db: float | None = None
     frequency_offset_hz: float | None = None
+    afc_locked: bool = False
+    afc_correction_applied_hz: float | None = None
     rgb_rows: list[list[int]] | None = Field(
         default=None,
         description=(
@@ -1262,6 +1304,10 @@ class DecodeCompleteEvent(BaseModel):
     fskid_checksum_valid: bool | None = Field(
         default=None,
         description="FSKID checksum passed; false means any decoded call is suspect"
+    )
+    listening_continues: bool = Field(
+        default=False,
+        description="True when an unattended capture resumed after this image",
     )
 
     timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))

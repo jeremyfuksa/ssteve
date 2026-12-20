@@ -32,18 +32,8 @@ from sstv_core.decode.correlation_vis_detector import (
 )
 from sstv_core.decode.hough_slant_corrector import HoughSlantCorrector
 from sstv_core.decode.image_saver import ImageSaver
-from sstv_core.decode.martin_decoder import (
-    MartinM1Config,
-    MartinM1Decoder,
-    MartinM2Config,
-)
-from sstv_core.decode.robot_decoder import Robot36Config, Robot36Decoder
+from sstv_core.decode.modes import DECODABLE_MODE_NAMES, mode_for_name
 from sstv_core.decode.rsv import DecodeMetrics
-from sstv_core.decode.scottie_decoder import (
-    ScottieS1Config,
-    ScottieS1Decoder,
-    ScottieS2Config,
-)
 from sstv_core.decode.sync_detector import SyncPulseDetector
 
 logger = logging.getLogger(__name__)
@@ -1294,13 +1284,7 @@ class RXManager:
     }
 
     # The subset _get_decoder can actually return a decoder for.
-    DECODABLE_MODES: ClassVar[tuple[str, ...]] = (
-        "ScottieS1",
-        "ScottieS2",
-        "MartinM1",
-        "MartinM2",
-        "Robot36",
-    )
+    DECODABLE_MODES: ClassVar[tuple[str, ...]] = DECODABLE_MODE_NAMES
 
     @staticmethod
     def _mode_name(mode: Any) -> str:
@@ -1319,26 +1303,8 @@ class RXManager:
         the stream runs at 22050 reads four times too much audio per line and
         decodes nothing usable.
         """
-        mode_lower = mode.lower().replace(" ", "").replace("_", "")
-        rate = self._sample_rate
-
-        if mode_lower == "scotties1":
-            return ScottieS1Decoder(ScottieS1Config(sample_rate=rate))
-        elif mode_lower == "scotties2":
-            # Same decoder, different timing -- see ScottieS2Config.
-            return ScottieS1Decoder(ScottieS2Config(sample_rate=rate))
-        elif mode_lower == "martinm1":
-            return MartinM1Decoder(MartinM1Config(sample_rate=rate))
-        elif mode_lower == "martinm2":
-            # Same decoder, different timing -- as ScottieS2 above. The
-            # corpus suite has decoded M2 this way since the off-air
-            # fixtures landed; only the product could not (#140), and
-            # M2 is 4 of our 14 captures including both FSKID ones.
-            return MartinM1Decoder(MartinM2Config(sample_rate=rate))
-        elif mode_lower == "robot36":
-            return Robot36Decoder(Robot36Config(sample_rate=rate))
-        else:
-            return None
+        registered = mode_for_name(mode)
+        return registered.build(self._sample_rate) if registered is not None else None
 
     async def cancel(self) -> None:
         """Cancel ongoing reception."""

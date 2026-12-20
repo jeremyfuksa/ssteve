@@ -16,6 +16,7 @@ from fastapi import APIRouter, HTTPException, Request, status
 from sstv_core.api.dsp_manager import dsp_manager
 from sstv_core.api.models import (
     DecodeAdjustRequest,
+    DecodeSource,
     DecodeStartRequest,
     DecodeStartResponse,
     DecodeState,
@@ -296,6 +297,9 @@ async def start_decode(
             band=request.band,
             frequency_hz=request.frequency_hz,
             file_path=request.file_path,
+            preserve_evidence=request.preserve_evidence,
+            capture_directory=request.capture_directory,
+            segment_seconds=request.segment_seconds,
         )
 
         # Build WebSocket URL
@@ -332,6 +336,7 @@ async def start_decode(
                 ),
             },
         ) from e
+
     except RuntimeError as e:
         if session is not None:
             # Mark FAILED first so the half-duplex lock is released even if
@@ -349,6 +354,7 @@ async def start_decode(
                 detail=concurrent_operation_detail(str(e)),
             ) from e
         raise
+
     except Exception as e:
         if session is not None:
             # Mark FAILED first so the half-duplex lock is released even if
@@ -360,6 +366,36 @@ async def start_decode(
             )
             await dsp_manager.stop_decode(session.session_id)
         raise
+
+
+@router.post(
+    "/sample", response_model=DecodeStartResponse, status_code=status.HTTP_201_CREATED
+)
+async def start_sample_decode(http_request: Request) -> DecodeStartResponse:
+    """Replay the bundled off-air sample through the exact live pipeline."""
+    from sstv_core.sample import bundled_sample_path
+
+    try:
+        sample = bundled_sample_path()
+    except FileNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={
+                "error": "SAMPLE_MISSING",
+                "message": "This build is missing its sample recording.",
+                "suggested_action": "Reinstall SSTeVe from a complete build.",
+            },
+        ) from exc
+    return await start_decode(
+        DecodeStartRequest(
+            source=DecodeSource.SAMPLE,
+            file_path=str(sample),
+            auto_detect=True,
+            save_image=True,
+            timeout_seconds=300,
+        ),
+        http_request,
+    )
 
 
 @router.get("/status/{session_id}", response_model=DecodeStatusResponse)

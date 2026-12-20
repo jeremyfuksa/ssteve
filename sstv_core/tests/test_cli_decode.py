@@ -24,6 +24,8 @@ def make_args(**overrides) -> argparse.Namespace:
         "file": None,
         "scan": False,
         "record": None,
+        "capture_dir": None,
+        "segment_minutes": 15.0,
         "usb": False,
         "spyserver": None,
         "band": None,

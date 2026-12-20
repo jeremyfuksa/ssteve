@@ -42,6 +42,7 @@ from sstv_core.decode.fsk_decoder import FSKIDResult
 from sstv_core.decode.rsv import DecodeMetrics, RSVCalculator
 from sstv_core.decode.rx_manager import RXManager, RXProgress, RXState
 from sstv_core.encode.tx_manager import TXManager, TXProgress, TXState
+from sstv_core.evidence import SegmentedAudioRecorder
 from sstv_core.sdr.bands import BAND_PRESETS, FM_BANDS
 from sstv_core.sdr.source import SpyServerSource
 from sstv_core.sdr.spyserver.client import SpyServerError, StreamStalledError
@@ -171,6 +172,8 @@ class DSPManager:
         # the operator's own is a fact about when the picture was heard,
         # and a later config change must not rewrite it.
         self._provenance: dict[UUID, dict[str, Any]] = {}
+        self._evidence_candidates: dict[UUID, str] = {}
+        self._continuous_sessions: set[UUID] = set()
 
         logger.info(
             "DSPManager initialized (database: %s)",
@@ -440,6 +443,9 @@ class DSPManager:
         band: str | None = None,
         frequency_hz: int | None = None,
         file_path: str | None = None,
+        preserve_evidence: bool = False,
+        capture_directory: str | None = None,
+        segment_seconds: float = 900.0,
     ) -> None:
         """Start real decode operation for a session.
 
@@ -455,6 +461,9 @@ class DSPManager:
             band: SpyServer only -- tune this band's calling frequency
             frequency_hz: SpyServer only -- tune this exact frequency
             file_path: File only -- the recording to replay
+            preserve_evidence: SpyServer only -- retain continuous WAV evidence
+            capture_directory: Optional destination for the evidence package
+            segment_seconds: Maximum duration of one evidence WAV segment
 
         Raises:
             ValueError: If device_id matches no known audio device
@@ -478,7 +487,12 @@ class DSPManager:
         # the default device or starting a session that can't hear anything.
         sdr_source: SpyServerSource | None = None
         file_source: FileSource | None = None
-        if file_path is not None and source != "file":
+        if preserve_evidence and source != "spyserver":
+            raise DecodeSourceError(
+                "Continuous evidence capture needs a SpyServer source.",
+                suggested_action="Send source: spyserver, or turn off preserve_evidence.",
+            )
+        if file_path is not None and source not in {"file", "sample"}:
             raise DecodeSourceError(
                 "A file_path only means something when decoding a recording.",
                 suggested_action="Send source: file, or drop file_path.",
@@ -492,6 +506,18 @@ class DSPManager:
                 frequency_hz=int(target["frequency_hz"]),
                 gain=None if target["gain"] is None else int(target["gain"]),
                 stall_timeout_sec=float(target["stall_timeout_sec"]),
+                capture_dir=(
+                    capture_directory
+                    or str(
+                        Path.home()
+                        / ".ssteve"
+                        / "captures"
+                        / f"{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}-{session_id}"
+                    )
+                    if preserve_evidence
+                    else None
+                ),
+                segment_seconds=segment_seconds,
             )
             receiver = station_key(f"{target['host']}:{target['port']}")
             own = {station_key(s) for s in target["my_stations"]}
@@ -511,7 +537,7 @@ class DSPManager:
                     "Send source: spyserver, or drop band/frequency_hz."
                 ),
             )
-        elif source == "file":
+        elif source in {"file", "sample"}:
             if not file_path:
                 raise DecodeSourceError(
                     "I need a recording to decode.",
@@ -535,7 +561,7 @@ class DSPManager:
             # Where a recording was heard is not something the file says.
             # Unknown, never guessed.
             provenance = {
-                "source": "file",
+                "source": source,
                 "receiver": None,
                 "heard_at": None,
                 "frequency_hz": None,
@@ -631,6 +657,22 @@ class DSPManager:
                 stream_ended = True
                 _cancel = asyncio.create_task(rx_mgr.cancel())  # noqa: RUF006
                 return
+            if progress.state == RXState.VIS_DETECTED and preserve_evidence:
+                recorder = sdr_source.audio_recorder if sdr_source is not None else None
+                if (
+                    isinstance(recorder, SegmentedAudioRecorder)
+                    and session_id not in self._evidence_candidates
+                ):
+                    self._evidence_candidates[session_id] = (
+                        recorder.manifest.begin_candidate(
+                            start_sample=max(
+                                0, recorder.current_sample - 2 * recorder.sample_rate
+                            ),
+                            mode=progress.mode,
+                            vis_confidence=progress.mode_confidence,
+                            sync_evidence={"detector": "correlation_vis"},
+                        )
+                    )
             # Fire-and-forget by design: task lifetime is tied to the running loop.
             _task = asyncio.create_task(  # noqa: RUF006
                 self._handle_rx_progress(session_id, progress)
@@ -644,23 +686,266 @@ class DSPManager:
         self._session_started[session_id] = time.time()
 
         # Start decode as background task
-        decode_task = asyncio.create_task(
-            rx_mgr.receive(
-                input_device_index=device_index,
-                mode=mode if not auto_detect else None,
-                timeout_sec=timeout_seconds,
-                save_image=save_image,
-                callsign=callsign,
+        decode_task: asyncio.Task[Path | None]
+        if preserve_evidence:
+            self._continuous_sessions.add(session_id)
+            decode_task = asyncio.create_task(
+                self._receive_continuously(
+                    session_id,
+                    rx_mgr,
+                    sdr_source,
+                    device_index,
+                    mode if not auto_detect else None,
+                    timeout_seconds,
+                    save_image,
+                    callsign,
+                )
             )
-        )
+        else:
+            decode_task = asyncio.create_task(
+                rx_mgr.receive(
+                    input_device_index=device_index,
+                    mode=mode if not auto_detect else None,
+                    timeout_sec=timeout_seconds,
+                    save_image=save_image,
+                    callsign=callsign,
+                )
+            )
         self._decode_tasks[session_id] = decode_task
 
         # Handle completion
-        decode_task.add_done_callback(
-            lambda t: asyncio.create_task(self._handle_decode_complete(session_id, t))
-        )
+        if preserve_evidence:
+            decode_task.add_done_callback(
+                lambda t: asyncio.create_task(
+                    self._handle_continuous_complete(session_id, t)
+                )
+            )
+        else:
+            decode_task.add_done_callback(
+                lambda t: asyncio.create_task(
+                    self._handle_decode_complete(session_id, t)
+                )
+            )
 
         logger.info("Decode task started for session %s", session_id)
+
+    def _finish_evidence_candidate(
+        self,
+        session_id: UUID,
+        recorder: SegmentedAudioRecorder | None,
+        status: str,
+        **facts: Any,
+    ) -> None:
+        """Give the current candidate one terminal classification."""
+        candidate_id = self._evidence_candidates.pop(session_id, None)
+        if candidate_id is None or recorder is None:
+            return
+        recorder.manifest.finish_candidate(
+            candidate_id,
+            status,
+            end_sample=recorder.current_sample,
+            **facts,
+        )
+
+    async def _announce_continuous_image(
+        self,
+        session_id: UUID,
+        result: Path,
+        rx_mgr: RXManager,
+        recorder: SegmentedAudioRecorder | None,
+    ) -> None:
+        """Save, account for and emit one image without ending the day."""
+        metrics = rx_mgr.get_decode_metrics()
+        fskid = rx_mgr.get_fskid_result()
+        rsv_report = (
+            RSVCalculator().calculate(metrics).to_string()
+            if metrics is not None
+            else None
+        )
+        image_id = None
+        if self._db_session_factory:
+            db_image_id = await self._create_image_record(
+                session_id, result, metrics, fskid
+            )
+            if db_image_id is not None:
+                image_id = str(db_image_id_to_uuid(db_image_id))
+        session_data = await session_manager.get_decode_session(session_id)
+        mode_str = session_data.metadata.get("mode") if session_data else None
+        await session_manager.update_decode_state(
+            session_id,
+            DecodeState.LISTENING,
+            {"filepath": str(result), "image_id": image_id},
+        )
+        await websocket_manager.broadcast(
+            session_id,
+            DecodeCompleteEvent(
+                image_id=UUID(image_id) if image_id else None,
+                filepath=str(result),
+                mode=self._mode_enum(mode_str),
+                duration_seconds=self._session_duration(session_id),
+                rsv_report=rsv_report,
+                fskid_detected=fskid is not None,
+                fskid_checksum_valid=(
+                    bool(fskid.checksum_valid) if fskid is not None else None
+                ),
+                listening_continues=True,
+            ).model_dump(mode="json"),
+        )
+        self._finish_evidence_candidate(
+            session_id,
+            recorder,
+            "decoded",
+            image_id=image_id,
+            image_path=str(result),
+            mode=mode_str,
+            rsv=rsv_report,
+            snr_db=getattr(metrics, "snr_db", None),
+            fskid=(
+                {
+                    "callsign": fskid.callsign,
+                    "confidence": fskid.confidence,
+                    "checksum_valid": fskid.checksum_valid,
+                }
+                if fskid is not None
+                else None
+            ),
+        )
+
+    async def _receive_continuously(
+        self,
+        session_id: UUID,
+        rx_mgr: RXManager,
+        source: SpyServerSource | None,
+        device_index: int | None,
+        mode: str | None,
+        timeout_seconds: float,
+        save_image: bool,
+        callsign: str | None,
+    ) -> None:
+        """Keep one radio stream and ledger alive across every picture."""
+        deadline = asyncio.get_running_loop().time() + timeout_seconds
+        try:
+            while True:
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    break
+                if source is not None and source.stream_failure is not None:
+                    break
+                result = await rx_mgr.receive(
+                    input_device_index=device_index,
+                    mode=mode,
+                    timeout_sec=remaining,
+                    save_image=save_image,
+                    callsign=callsign,
+                )
+                recorder = source.audio_recorder if source is not None else None
+                segmented = (
+                    recorder if isinstance(recorder, SegmentedAudioRecorder) else None
+                )
+                if result is not None:
+                    await self._announce_continuous_image(
+                        session_id, result, rx_mgr, segmented
+                    )
+                    continue
+                unsupported = rx_mgr.get_unsupported_mode()
+                if unsupported:
+                    self._finish_evidence_candidate(
+                        session_id,
+                        segmented,
+                        "unsupported_mode",
+                        mode=unsupported,
+                        detail=f"No production decoder for {unsupported}.",
+                    )
+                    continue
+                if source is not None and source.stream_failure is not None:
+                    self._finish_evidence_candidate(
+                        session_id,
+                        segmented,
+                        "stream_failure",
+                        detail=source.stream_failure.message,
+                    )
+                    break
+                self._finish_evidence_candidate(
+                    session_id,
+                    segmented,
+                    "incomplete_signal",
+                    detail="The signal ended before a complete image was decoded.",
+                )
+                break
+        except asyncio.CancelledError:
+            recorder = source.audio_recorder if source is not None else None
+            segmented = recorder if isinstance(recorder, SegmentedAudioRecorder) else None
+            self._finish_evidence_candidate(
+                session_id, segmented, "incomplete_signal", detail="Session stopped."
+            )
+            raise
+        except Exception as exc:
+            recorder = source.audio_recorder if source is not None else None
+            segmented = recorder if isinstance(recorder, SegmentedAudioRecorder) else None
+            self._finish_evidence_candidate(
+                session_id, segmented, "decoder_failure", detail=str(exc)
+            )
+            raise
+        finally:
+            if source is not None:
+                source.close_recording()
+
+    async def _handle_continuous_complete(
+        self, session_id: UUID, task: asyncio.Task
+    ) -> None:
+        """End a day with exactly one truthful terminal event."""
+        source = self._sdr_sources.get(session_id)
+        try:
+            task.result()
+            failure = source.stream_failure if source is not None else None
+            if failure is not None:
+                stalled = isinstance(failure, StreamStalledError)
+                event = ErrorEvent(
+                    error_code="STREAM_STALLED" if stalled else "STREAM_LOST",
+                    message=failure.message,
+                    recoverable=True,
+                    suggested_action=failure.suggested_action or None,
+                ).model_dump(mode="json")
+                await session_manager.finalize_decode_state(
+                    session_id,
+                    DecodeState.FAILED,
+                    {"error": failure.message},
+                    lambda: websocket_manager.broadcast(session_id, event),
+                )
+            else:
+                event = ErrorEvent(
+                    error_code="CAPTURE_COMPLETE",
+                    message="The unattended capture window is complete.",
+                    recoverable=True,
+                    suggested_action="Review and verify the evidence report.",
+                ).model_dump(mode="json")
+                await session_manager.finalize_decode_state(
+                    session_id,
+                    DecodeState.STOPPED,
+                    {},
+                    lambda: websocket_manager.broadcast(session_id, event),
+                )
+        except asyncio.CancelledError:
+            await session_manager.update_decode_state(session_id, DecodeState.STOPPED)
+        except Exception as exc:
+            event = ErrorEvent(
+                error_code="DECODE_ERROR", message=str(exc), recoverable=False
+            ).model_dump(mode="json")
+            await session_manager.finalize_decode_state(
+                session_id,
+                DecodeState.FAILED,
+                {"error": str(exc)},
+                lambda: websocket_manager.broadcast(session_id, event),
+            )
+        finally:
+            self._rx_managers.pop(session_id, None)
+            self._decode_tasks.pop(session_id, None)
+            self._sdr_sources.pop(session_id, None)
+            self._provenance.pop(session_id, None)
+            self._session_started.pop(session_id, None)
+            self._guidance_players.pop(session_id, None)
+            self._evidence_candidates.pop(session_id, None)
+            self._continuous_sessions.discard(session_id)
 
     async def stop_decode(self, session_id: UUID) -> None:
         """Stop active decode operation.
@@ -689,6 +974,8 @@ class DSPManager:
         self._decode_tasks.pop(session_id, None)
         self._sdr_sources.pop(session_id, None)
         self._provenance.pop(session_id, None)
+        self._evidence_candidates.pop(session_id, None)
+        self._continuous_sessions.discard(session_id)
 
         logger.info("Decode session %s stopped", session_id)
 
@@ -954,9 +1241,20 @@ class DSPManager:
             RXState.SAVING: DecodeState.DECODING,
             RXState.COMPLETE: DecodeState.COMPLETED,
             RXState.STOPPED: DecodeState.STOPPED,
-            RXState.ERROR: DecodeState.FAILED,
+            # Do not expose a terminal error state from progress.  The
+            # completed-task handler has the typed stream failure and emits
+            # its final event together with the state transition.  Publishing
+            # FAILED here let a client observe failure before it could learn
+            # whether the stream stalled, disconnected, or the decoder erred.
+            RXState.ERROR: DecodeState.LISTENING,
         }
         api_state = state_map.get(progress.state, DecodeState.LISTENING)
+        if session_id in self._continuous_sessions and progress.state in {
+            RXState.COMPLETE,
+            RXState.STOPPED,
+        }:
+            # One picture ended, not the unattended receive session.
+            api_state = DecodeState.LISTENING
 
         # Update session state
         try:
@@ -1001,6 +1299,8 @@ class DSPManager:
                 rows, first_row = self._rows_since(
                     session_id, sent_through, progress.current_line
                 )
+                frequency_offset = metadata.get("frequency_offset_hz")
+                afc_correction = metadata.get("afc_correction_applied_hz")
                 await websocket_manager.broadcast(
                     session_id,
                     ScanlineUpdateEvent(
@@ -1009,6 +1309,17 @@ class DSPManager:
                         progress_percent=min(100.0, max(0.0, progress.percent_complete)),
                         signal_quality=min(1.0, max(0.0, progress.signal_quality)),
                         snr_db=live_snr,
+                        frequency_offset_hz=(
+                            float(frequency_offset)
+                            if isinstance(frequency_offset, int | float)
+                            else None
+                        ),
+                        afc_locked=bool(metadata.get("afc_locked", False)),
+                        afc_correction_applied_hz=(
+                            float(afc_correction)
+                            if isinstance(afc_correction, int | float)
+                            else None
+                        ),
                         rgb_rows=rows,
                         first_row=first_row,
                     ).model_dump(mode="json"),
@@ -1146,22 +1457,20 @@ class DSPManager:
                         "stalled" if stalled else "lost",
                         failure.message,
                     )
-                    await session_manager.update_decode_state(
+                    event = ErrorEvent(
+                        error_code="STREAM_STALLED" if stalled else "STREAM_LOST",
+                        message=(
+                            f"{failure.message} I stopped listening -- "
+                            f"{cause}, not a weak signal."
+                        ),
+                        recoverable=True,
+                        suggested_action=failure.suggested_action or None,
+                    ).model_dump(mode="json")
+                    await session_manager.finalize_decode_state(
                         session_id,
                         DecodeState.FAILED,
                         {"error": failure.message},
-                    )
-                    await websocket_manager.broadcast(
-                        session_id,
-                        ErrorEvent(
-                            error_code="STREAM_STALLED" if stalled else "STREAM_LOST",
-                            message=(
-                                f"{failure.message} I stopped listening -- "
-                                f"{cause}, not a weak signal."
-                            ),
-                            recoverable=True,
-                            suggested_action=failure.suggested_action or None,
-                        ).model_dump(mode="json"),
+                        lambda: websocket_manager.broadcast(session_id, event),
                     )
                 elif unsupported:
                     # VIS identified the mode; we have no decoder for it yet.

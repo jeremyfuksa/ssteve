@@ -500,10 +500,18 @@ def _decode_spyserver(args: argparse.Namespace) -> int:
     # substitute SpyServerSource here, and a direct import would give them
     # the real class and a real socket.
     record_path = getattr(args, "record", None)
+    capture_dir = getattr(args, "capture_dir", None)
+    if record_path and capture_dir:
+        log_event(
+            "error",
+            message="Choose one evidence format, not both.",
+            suggested_action="Use --capture-dir for a segmented day or --record for one WAV.",
+        )
+        return 1
     # Recording implies an overnight listen, so it also turns off quitting at
     # the first picture. Nothing else changes: without --record this is the
     # single-shot decode it has always been.
-    continuous = record_path is not None
+    continuous = record_path is not None or capture_dir is not None
 
     # A USB radio is the same pipeline with a different transport: the
     # client is injected and SpyServerSource never builds a network one.
@@ -533,6 +541,8 @@ def _decode_spyserver(args: argparse.Namespace) -> int:
         stall_timeout_sec=float(stored["stall_timeout_sec"]),
         monitor_port=getattr(args, "monitor_stream", None),
         record_path=record_path,
+        capture_dir=capture_dir,
+        segment_seconds=float(getattr(args, "segment_minutes", 15.0)) * 60.0,
         client=usb_client,
     )
     log_event(
@@ -562,9 +572,29 @@ def _decode_spyserver(args: argparse.Namespace) -> int:
     # Latched so a stream that fails mid-listen is announced once rather
     # than on every progress tick until cancellation takes effect.
     stall_reported = False
+    active_candidate: str | None = None
+
+    def evidence_recorder():
+        from sstv_core.evidence import SegmentedAudioRecorder
+
+        recorder = getattr(src, "audio_recorder", None)
+        return recorder if isinstance(recorder, SegmentedAudioRecorder) else None
+
+    def finish_candidate(status: str, **facts: Any) -> None:
+        nonlocal active_candidate
+        recorder = evidence_recorder()
+        if recorder is None or active_candidate is None:
+            return
+        recorder.manifest.finish_candidate(
+            active_candidate,
+            status,
+            end_sample=recorder.current_sample,
+            **facts,
+        )
+        active_candidate = None
 
     def on_progress(progress) -> None:
-        nonlocal loudest_listening_rms, monitor_reported, stall_reported
+        nonlocal loudest_listening_rms, monitor_reported, stall_reported, active_candidate
         if not monitor_reported:
             # getattr, not attribute access: the source here is duck-typed
             # (AudioStreamManager is the other implementation, and tests
@@ -582,6 +612,22 @@ def _decode_spyserver(args: argparse.Namespace) -> int:
                     channels=1,
                 )
         listening = progress.state.value == "listening"
+
+        if progress.state.value == "vis_detected" and active_candidate is None:
+            recorder = evidence_recorder()
+            if recorder is not None:
+                active_candidate = recorder.manifest.begin_candidate(
+                    start_sample=max(0, recorder.current_sample - 2 * recorder.sample_rate),
+                    mode=progress.mode,
+                    vis_confidence=float(progress.mode_confidence),
+                    sync_evidence={"detector": "correlation_vis"},
+                )
+                log_event(
+                    "candidate_detected",
+                    candidate_id=active_candidate,
+                    mode=progress.mode,
+                    vis_confidence=round(float(progress.mode_confidence), 3),
+                )
 
         # A stalled stream is caught here rather than after the decode.
         # The client detects it correctly and latches it, but the report
@@ -664,12 +710,47 @@ def _decode_spyserver(args: argparse.Namespace) -> int:
                         mode=args.mode, timeout_sec=remaining, save_image=True
                     )
                     if got is None:
+                        unsupported = rx.get_unsupported_mode()
+                        if unsupported:
+                            finish_candidate(
+                                "unsupported_mode",
+                                mode=unsupported,
+                                detail=f"No production decoder for {unsupported}.",
+                            )
+                        elif src.stream_failure is not None:
+                            finish_candidate(
+                                "stream_failure",
+                                detail=src.stream_failure.message,
+                            )
+                        elif active_candidate is not None:
+                            finish_candidate(
+                                "incomplete_signal",
+                                detail="The signal ended before a complete image was decoded.",
+                            )
                         # Timed out, or the stream failed during the pass.
                         # Either way the checks at the top of the loop
                         # decide whether the session goes on.
                         continue
                     last = got
                     decoded_paths.append(got)
+                    metrics = rx.get_decode_metrics()
+                    fskid = rx.get_fskid_result()
+                    finish_candidate(
+                        "decoded",
+                        image_path=str(got),
+                        mode=getattr(metrics, "mode", None) or getattr(rx, "_mode", None),
+                        snr_db=getattr(metrics, "snr_db", None),
+                        rsv=None,
+                        fskid=(
+                            {
+                                "callsign": fskid.callsign,
+                                "confidence": fskid.confidence,
+                                "checksum_valid": fskid.checksum_valid,
+                            }
+                            if fskid is not None
+                            else None
+                        ),
+                    )
                     log_event(
                         "image_decoded",
                         output_path=str(got),
@@ -684,12 +765,15 @@ def _decode_spyserver(args: argparse.Namespace) -> int:
                 )
             )
     except SpyServerError as exc:
+        finish_candidate("stream_failure", detail=exc.message)
         log_event("error", message=exc.message, suggested_action=exc.suggested_action)
         return 1
     except KeyboardInterrupt:
+        finish_candidate("incomplete_signal", detail="Stopped by the operator.")
         log_event("decode_stopped", message="Stopped by user.")
         return 130
     except Exception as exc:
+        finish_candidate("decoder_failure", detail=str(exc))
         # The wording follows the transport. This said "The SpyServer
         # decode failed" and advised checking a server address for every
         # failure, which sent an operator with a USB radio off to fix a
@@ -1424,6 +1508,82 @@ def _decode_file(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_evidence(args: argparse.Namespace) -> int:
+    """Inspect and replay an unattended capture without hand-editing WAVs."""
+    import tempfile
+    import wave
+
+    from sstv_core.evidence import (
+        CaptureManifest,
+        EvidenceError,
+        extract_candidate,
+        sha256,
+        stitch_capture,
+    )
+
+    try:
+        manifest = CaptureManifest.open(args.capture_dir)
+        if args.action == "report":
+            if args.json:
+                print(json.dumps(manifest.summary(), indent=2, sort_keys=True))
+            else:
+                print(manifest.human_report())
+            return 0 if manifest.summary()["reconciled"] else 2
+
+        if args.action == "verify":
+            for segment in manifest.data["segments"]:
+                path = manifest.root / segment["file"]
+                if not path.exists() or sha256(path) != segment["sha256"]:
+                    raise EvidenceError(f"Missing or changed segment: {path.name}")
+            summary = manifest.summary()
+            if not summary["reconciled"]:
+                raise EvidenceError("Candidate counts do not reconcile")
+            if summary["recording_error"]:
+                raise EvidenceError(summary["recording_error"]["message"])
+            print("Evidence package verified; every candidate has one terminal class.")
+            return 0
+
+        if args.action == "extract":
+            if not args.candidate or not args.output:
+                raise EvidenceError("extract needs --candidate and --output")
+            metadata = extract_candidate(
+                manifest.root,
+                args.candidate,
+                args.output,
+                license_status=args.license_status,
+            )
+            print(json.dumps(metadata, indent=2, sort_keys=True))
+            return 0
+
+        # Replay uses the same --file --scan path as any ordinary recording.
+        # The temporary joined WAV is streamed one segment at a time and
+        # removed afterwards; the operator never has to splice files.
+        with tempfile.NamedTemporaryFile(
+            prefix="ssteve-replay-", suffix=".wav", dir=manifest.root, delete=False
+        ) as temporary:
+            joined = Path(temporary.name)
+        try:
+            stitch_capture(manifest.root, joined)
+            replay_args = argparse.Namespace(
+                file=str(joined),
+                scan=True,
+                mode=None,
+                output=args.output,
+                verbose=args.verbose,
+                json=args.json,
+            )
+            return _decode_file(replay_args)
+        finally:
+            joined.unlink(missing_ok=True)
+    except (EvidenceError, OSError, wave.Error) as exc:
+        log_event(
+            "error",
+            message=f"I couldn't use that evidence package: {exc}",
+            suggested_action="Run `evidence verify` and check the capture folder.",
+        )
+        return 1
+
+
 def cmd_encode(args: argparse.Namespace) -> int:
     """Execute encode command.
 
@@ -1803,6 +1963,23 @@ Examples:
         ),
     )
     decode_parser.add_argument(
+        "--capture-dir",
+        type=str,
+        default=None,
+        metavar="DIRECTORY",
+        help=(
+            "Keep a long SpyServer listen as atomic WAV segments plus a durable "
+            "candidate manifest. This is the unattended-day evidence format and "
+            "also keeps listening after each image."
+        ),
+    )
+    decode_parser.add_argument(
+        "--segment-minutes",
+        type=float,
+        default=15.0,
+        help="Length of each --capture-dir WAV segment (default: 15 minutes).",
+    )
+    decode_parser.add_argument(
         "--monitor-stream",
         type=int,
         default=None,
@@ -1858,6 +2035,22 @@ Examples:
         subparsers.add_parser("list-devices", help="List available audio devices")
     )
 
+    evidence_parser = subparsers.add_parser(
+        "evidence", help="Inspect, verify, replay or curate a day capture"
+    )
+    _add_global_flags(evidence_parser)
+    evidence_parser.add_argument(
+        "action", choices=["report", "verify", "replay", "extract"]
+    )
+    evidence_parser.add_argument("capture_dir", help="Directory containing capture.json")
+    evidence_parser.add_argument("--candidate", help="Candidate ID for extract")
+    evidence_parser.add_argument("--output", help="Output WAV or replay image prefix")
+    evidence_parser.add_argument(
+        "--license-status",
+        choices=["redistributable", "private", "redacted"],
+        default="private",
+    )
+
     return parser
 
 
@@ -1890,6 +2083,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_encode(args)
     elif args.command == "list-devices":
         return cmd_list_devices(args)
+    elif args.command == "evidence":
+        return cmd_evidence(args)
     else:
         parser.print_help()
         return 1

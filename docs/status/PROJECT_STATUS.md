@@ -1,7 +1,12 @@
 # SSTeVe Project Status
 
-**Last Updated:** 2026-08-09 (documentation reconciliation, #70; every claim verified by measurement, not extrapolated)
-**Current Focus:** Backend complete for beta scope. Next epoch: the desktop shell (`sstv_desktop/` is still empty; the REST/WebSocket contract it builds on is done and honest).
+**Last Updated:** 2026-09-15 (roadmap re-baselined around proof-stage releases; implementation detail below may lag current code)
+**Current Focus (2026-09-15):** v0.1.0 is the MVP proof: one unattended day
+on 20 m through Jeremy's SpyServer, with replayable evidence and every candidate
+transmission accounted for. The desktop receive shell now exists. The release sequence
+then repeats the day proof with a laptop-connected Airspy HF+ (v0.2.0), radio audio-in
+(v0.3.0), and only then adds transmission (v0.4.0). The GitHub project and milestones
+are the live scope; this file remains implementation history below that status line.
 
 ---
 

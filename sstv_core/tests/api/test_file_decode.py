@@ -16,9 +16,11 @@ from typing import Any
 import numpy as np
 import pytest
 import soundfile as sf
+from fastapi.testclient import TestClient
 
 from sstv_core.api import dsp_manager as dsp_module
 from sstv_core.api.dsp_manager import DecodeSourceError, DSPManager
+from sstv_core.api.main import app
 from sstv_core.api.session_manager import session_manager
 from sstv_core.audio.file_source import ENGINE_RATE, FileSource
 
@@ -184,10 +186,6 @@ class TestWiring:
 
 class TestRoute:
     def test_route_forwards_the_path(self, mock_dsp_manager, tone_wav):
-        from fastapi.testclient import TestClient
-
-        from sstv_core.api.main import app
-
         response = TestClient(app).post(
             "/api/v1/decode/start",
             json={"source": "file", "file_path": str(tone_wav)},
@@ -196,4 +194,13 @@ class TestRoute:
         kwargs = mock_dsp_manager.start_decode.await_args.kwargs
         assert kwargs["source"] == "file"
         assert kwargs["file_path"] == str(tone_wav)
+        session_manager.reset()
+
+    def test_bundled_sample_uses_the_live_file_pipeline(self, mock_dsp_manager) -> None:
+        response = TestClient(app).post("/api/v1/decode/sample")
+
+        assert response.status_code == 201, response.text
+        call = mock_dsp_manager.start_decode.await_args.kwargs
+        assert call["source"] == "sample"
+        assert Path(call["file_path"]).exists()
         session_manager.reset()

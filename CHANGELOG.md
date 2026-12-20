@@ -41,6 +41,15 @@ the picture as it arrives. Receive only — transmit is v0.2.
   still be placed.
 - **Decode a recording through the live pipeline**, the same path a live
   signal takes, so replaying a capture proves something about live decoding.
+- **Run an unattended evidence capture.** A day on a SpyServer is retained as
+  bounded WAV segments with an atomic manifest; each detected transmission is
+  classified once, can be extracted with its provenance, and the whole day can
+  be replayed through the ordinary decoder.
+- **Test a SpyServer before listening.** The first-run setup checks name
+  resolution, connection, protocol, tuning, and that live samples arrive, and
+  explains which step failed.
+- **Try a bundled off-air sample** from the desktop setup instead of needing a
+  radio before seeing the decoder work.
 - **The FSKID callsign in a scanned file's name**, when the transmission
   carried one.
 
@@ -84,6 +93,9 @@ the picture as it arrives. Receive only — transmit is v0.2.
 - **A session ends when its stream dies**, rather than listening to a frozen
   buffer until the timeout. A dead network link no longer reads as a weak
   signal.
+- **AFC is visible and controllable while listening.** The receive view shows
+  its lock/correction state, exposes its range, and makes a manual frequency
+  adjustment take precedence when that is what the operator needs.
 
 ### Fixed
 

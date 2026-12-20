@@ -8,7 +8,9 @@ Endpoints:
 
 from __future__ import annotations
 
+import asyncio
 import os
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -17,10 +19,109 @@ from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
 from sstv_core.api.main import get_db_session
-from sstv_core.api.models import Configuration, OperatingConditionMode, PTTMethod, SSTVMode
+from sstv_core.api.models import (
+    Configuration,
+    OperatingConditionMode,
+    PTTMethod,
+    SpyServerTestRequest,
+    SpyServerTestResponse,
+    SSTVMode,
+)
 from sstv_core.config import ConfigManager
+from sstv_core.sdr.spyserver.client import (
+    ConnectionRejectedError,
+    NameResolutionError,
+    ProtocolMismatchError,
+    SpyServerClient,
+    SpyServerError,
+    StreamStalledError,
+    TuningUnsupportedError,
+)
 
 router = APIRouter(prefix="/config", tags=["config"])
+
+
+def _test_spyserver(request: SpyServerTestRequest) -> SpyServerTestResponse:
+    """Run the blocking protocol proof away from the API event loop."""
+    client = SpyServerClient(request.host, request.port, stall_timeout_sec=3.0)
+    received = 0
+    first_sample = threading.Event()
+
+    def on_iq(samples: Any) -> None:
+        nonlocal received
+        received += len(samples)
+        first_sample.set()
+
+    try:
+        client.connect()
+        info = client.device_info
+        sync = client.client_sync
+        if info is None or sync is None:
+            raise ProtocolMismatchError(
+                "The server didn't identify its receiver.",
+                suggested_action="Check that this endpoint is a SpyServer.",
+            )
+        if not sync.can_control:
+            raise TuningUnsupportedError(
+                "This SpyServer doesn't allow receiver control.",
+                suggested_action="Enable tuning for clients, or use another server.",
+            )
+        client.tune(request.frequency_hz)
+        gain = request.gain
+        if gain is None:
+            gain = max(0, round(info.maximum_gain_index * 0.75))
+        if gain > info.maximum_gain_index:
+            raise TuningUnsupportedError(
+                f"Gain {gain} is above this receiver's maximum of {info.maximum_gain_index}.",
+                suggested_action=f"Use a gain from 0 to {info.maximum_gain_index}.",
+            )
+        client.start_streaming(on_iq, gain=gain)
+        if not first_sample.wait(3.0):
+            failure = client.stream_error
+            if isinstance(failure, TuningUnsupportedError):
+                raise failure
+            raise StreamStalledError()
+        return SpyServerTestResponse(
+            receiver_identity=f"type {info.device_type}, serial {info.device_serial}",
+            sample_rate=client.sample_rate,
+            can_control=True,
+            minimum_frequency_hz=sync.minimum_iq_center_frequency,
+            maximum_frequency_hz=sync.maximum_iq_center_frequency,
+            maximum_gain_index=info.maximum_gain_index,
+            samples_received=received,
+        )
+    finally:
+        client.close()
+
+
+@router.post("/test-spyserver", response_model=SpyServerTestResponse)
+async def test_spyserver(request: SpyServerTestRequest) -> SpyServerTestResponse:
+    """Prove handshake, tuning permission and sample flow before saving."""
+    try:
+        return await asyncio.to_thread(_test_spyserver, request)
+    except (
+        NameResolutionError,
+        ConnectionRejectedError,
+        ProtocolMismatchError,
+        TuningUnsupportedError,
+        StreamStalledError,
+        SpyServerError,
+    ) as exc:
+        code = {
+            NameResolutionError: "SPYSERVER_DNS_FAILED",
+            ConnectionRejectedError: "SPYSERVER_CONNECTION_REFUSED",
+            ProtocolMismatchError: "SPYSERVER_PROTOCOL_MISMATCH",
+            TuningUnsupportedError: "SPYSERVER_TUNING_UNSUPPORTED",
+            StreamStalledError: "SPYSERVER_NO_SAMPLES",
+        }.get(type(exc), "SPYSERVER_UNAVAILABLE")
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "error": code,
+                "message": exc.message,
+                "suggested_action": exc.suggested_action,
+            },
+        ) from exc
 
 
 def _get_config_manager(session: Session) -> ConfigManager:
